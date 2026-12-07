@@ -98,7 +98,12 @@ public class MTEElectricBlastFurnace extends MTEAbstractMultiFurnace<MTEElectric
             PollutionTypes.HEAT,
             Sampler.FROM_OTHERS,
             MachineStats.ENERGY,
-            Response.points(0, 1, 10_000, 0.95, 20_000, 1, 32_000, 1.05))
+            Response.builder()
+                .startingPoint(0, 1)
+                .linearTo(10_000, 0.95)
+                .linearTo(20_000, 1)
+                .linearTo(32_000, 1.05)
+                .build())
         .build();
 
     private int mHeatingCapacity = 0;
