@@ -3,6 +3,7 @@ package gregtech.api.pollution.effect;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.DoubleFunction;
 import java.util.function.DoubleUnaryOperator;
 
@@ -49,27 +50,29 @@ public interface Response {
 
     final class Builder {
 
-        private static final double DEFAULT_SMOOTHING_PERCENT = 5;
+        private static final double DEFAULT_SMOOTHING_PERCENT = 10;
         private static final double DERIVATIVE_STEP = 1e-4;
+        private static final double DAMPED_TOLERANCE = 1e-12;
 
         private final List<Point> points = new ArrayList<>();
+        private BiFunction<Point, Segment, Segment> headExtension;
+        private BiFunction<Point, Segment, Segment> tailExtension;
 
         private Builder() {}
 
         public Builder startingPoint(double x, double y) {
             if (!points.isEmpty()) throw new IllegalStateException("Starting point already set");
-            validatePoint(x, y);
             points.add(new Point(x, y, plateau(y), 0));
             return this;
         }
 
         public Builder linearTo(double x, double y) {
-            validateSegment(x, y);
+            validateSegment(x);
             return addSegment(x, y, t -> t, t -> new Derivatives(1, 0));
         }
 
         public Builder quadraticTo(double x, double y) {
-            validateSegment(x, y);
+            validateSegment(x);
             return addSegment(x, y, t -> t * t, t -> new Derivatives(2 * t, 2));
         }
 
@@ -77,17 +80,16 @@ public interface Response {
             return customTo(x, y, shape, null);
         }
 
+        // I'm sure no one will use this, but maybe someone will want
+        // to model a response curve as accurately as possible
         public Builder customTo(double x, double y, DoubleUnaryOperator shape, DoubleUnaryOperator firstDerivative,
             DoubleUnaryOperator secondDerivative) {
-            Objects.requireNonNull(firstDerivative);
-            Objects.requireNonNull(secondDerivative);
-            return customTo(x, y, shape,
-                t -> new Derivatives(firstDerivative.applyAsDouble(t), secondDerivative.applyAsDouble(t)));
+            return customTo(x, y, shape, analyticDerivatives(firstDerivative, secondDerivative));
         }
 
         private Builder customTo(double x, double y, DoubleUnaryOperator shape, DoubleFunction<Derivatives> derivatives) {
             Objects.requireNonNull(shape);
-            validateSegment(x, y);
+            validateSegment(x);
 
             double start = shape.applyAsDouble(0);
             double range = shape.applyAsDouble(1) - start;
@@ -100,14 +102,46 @@ public interface Response {
             });
         }
 
+        public Builder setHeadFunction(DoubleUnaryOperator function) {
+            headExtension = shiftedExtension(function, x -> numericalDerivatives(function, x));
+            return this;
+        }
+
+        public Builder setHeadFunction(DoubleUnaryOperator function, DoubleUnaryOperator firstDerivative,
+            DoubleUnaryOperator secondDerivative) {
+            headExtension = shiftedExtension(function, analyticDerivatives(firstDerivative, secondDerivative));
+            return this;
+        }
+
+        public Builder setTailFunction(DoubleUnaryOperator function) {
+            tailExtension = shiftedExtension(function, x -> numericalDerivatives(function, x));
+            return this;
+        }
+
+        public Builder setTailFunction(DoubleUnaryOperator function, DoubleUnaryOperator firstDerivative,
+            DoubleUnaryOperator secondDerivative) {
+            tailExtension = shiftedExtension(function, analyticDerivatives(firstDerivative, secondDerivative));
+            return this;
+        }
+
+        public Builder setDampedHead(double x, double y) {
+            headExtension = (point, adjacent) -> dampedExtension(point, adjacent, x, y, -1);
+            return this;
+        }
+
+        public Builder setDampedTail(double x, double y) {
+            tailExtension = (point, adjacent) -> dampedExtension(point, adjacent, x, y, 1);
+            return this;
+        }
+
         public Builder smoothPoint() {
             return smoothPoint(DEFAULT_SMOOTHING_PERCENT);
         }
 
         public Builder smoothPoint(double percent) {
+            if (!(percent >= 0 && percent <= 50))
+                throw new IllegalArgumentException("Smoothing must be in [0, 50]");
             if (points.isEmpty()) throw new IllegalStateException("Set the starting point first");
-            if (!(percent >= 0 && percent <= 100))
-                throw new IllegalArgumentException("Smoothing must be in [0, 100]");
 
             int index = points.size() - 1;
             Point point = points.get(index);
@@ -118,13 +152,24 @@ public interface Response {
         public Response build() {
             int size = points.size();
             if (size == 0) throw new IllegalStateException("Set the starting point first");
-            double endY = points.get(size - 1).y;
-            if (size == 1) return constant(endY);
-
-            Segment plateau = plateau(endY);
-            double[] left = new double[size];
-            double[] right = new double[size];
-            resolveWindowOverlaps(left, right);
+            Point first = points.getFirst();
+            Point last = points.getLast();
+            double startX = first.x;
+            double startY = first.y;
+            double endY = last.y;
+            Segment beforeStart = headExtension == null
+                ? first.incoming
+                : headExtension.apply(first, size > 1 ? points.get(1).incoming : null);
+            Segment afterEnd = tailExtension == null
+                ? plateau(endY)
+                : tailExtension.apply(last, size > 1 ? last.incoming : null);
+            if (size == 1) {
+                return x -> {
+                    if (x < startX) return beforeStart.response.at(x);
+                    if (x > startX) return afterEnd.response.at(x);
+                    return startY;
+                };
+            }
 
             double[] ends = new double[2 * size];
             Response[] curve = new Response[ends.length];
@@ -132,13 +177,25 @@ public interface Response {
 
             for (int i = 0; i < size; i++) {
                 Point point = points.get(i);
-                ends[count] = left[i];
-                curve[count++] = point.incoming.response;
+                Segment incoming = i == 0 ? beforeStart : point.incoming;
+                double x = point.x;
+                boolean smooth = point.smoothingPercent > 0;
+                double halfWidth = 0;
+                if (smooth) {
+                    double previousX = i > 0 ? points.get(i - 1).x : Double.NEGATIVE_INFINITY;
+                    double nextX = i + 1 < size ? points.get(i + 1).x : Double.POSITIVE_INFINITY;
+                    halfWidth = Math.min(x - previousX, nextX - x) * (point.smoothingPercent / 100);
+                }
 
-                if (point.smoothingPercent > 0) {
-                    ends[count] = right[i];
-                    curve[count++] = quinticTransition(point.x, left[i], right[i],
-                        point.incoming, i + 1 < size ? points.get(i + 1).incoming : plateau);
+                double left = x - halfWidth;
+                ends[count] = left;
+                curve[count++] = incoming.response;
+
+                if (smooth) {
+                    double right = x + halfWidth;
+                    ends[count] = right;
+                    curve[count++] = smoothTransition(
+                        point, left, right, incoming, i + 1 < size ? points.get(i + 1).incoming : afterEnd);
                 }
             }
 
@@ -147,53 +204,44 @@ public interface Response {
                 for (int i = 0; i < length; i++) {
                     if (x <= ends[i]) return curve[i].at(x);
                 }
-                return endY;
+                return afterEnd.response.at(x);
             };
         }
 
-        private void resolveWindowOverlaps(double[] left, double[] right) {
-            int size = points.size();
-            for (int i = 0; i < size; i++) {
-                Point point = points.get(i);
-                double c = point.x;
-                double a = i > 0 ? points.get(i - 1).x : Double.NEGATIVE_INFINITY;
-                double b = i + 1 < size ? points.get(i + 1).x : Double.POSITIVE_INFINITY;
-                double w = 0;
-                if (point.smoothingPercent > 0) {
-                    double fraction = point.smoothingPercent / 100;
-                    w = Math.min(i > 0 ? scaledLength(a, c, fraction) : Double.POSITIVE_INFINITY,
-                        i + 1 < size ? scaledLength(c, b, fraction) : Double.POSITIVE_INFINITY);
-                    if (w == 0) throw new IllegalStateException("Unrepresentable smoothing width at " + c);
-                }
-
-                left[i] = Math.max(a, c - w);
-                right[i] = Math.min(b, c + w);
-                if (i == 0 || right[i - 1] <= left[i]) continue;
-
-                double split = Math.max(left[i], Math.min(a * 0.5 + c * 0.5, right[i - 1]));
-                left[i - 1] = Math.max(left[i - 1], a - (split - a));
-                right[i - 1] = left[i] = split;
-                right[i] = Math.min(right[i], c + (c - split));
-            }
-        }
-
-        private static double scaledLength(double left, double right, double fraction) {
-            double length = right - left;
-            return Double.isFinite(length) ? fraction * length : fraction * right - fraction * left;
-        }
-
-        private static Response quinticTransition(double center, double left, double right, Segment before,
+        private static Response smoothTransition(Point point, double left, double right, Segment before,
             Segment after) {
-            double h = right - left;
-            if (!(left < center && center < right) || !Double.isFinite(h))
+            double center = point.x;
+            if (!(left < center && center < right))
                 throw new IllegalStateException("Unrepresentable smoothing window at " + center);
 
-            Derivatives start = before.derivatives.apply(left);
-            Derivatives end = after.derivatives.apply(right);
-            double a0 = before.response.at(left);
+            double leftY = before.response.at(left);
+            double centerY = point.y;
+            double rightY = after.response.at(right);
+            double leftSlope = (centerY - leftY) / (center - left);
+            double rightSlope = (rightY - centerY) / (right - center);
+            Derivatives middle = new Derivatives(harmonicMean(leftSlope, rightSlope), 0);
+
+            Response leftHalf = quinticTransition(left, center, leftY, centerY, before.derivatives.apply(left), middle);
+            Response rightHalf = quinticTransition(center, right, centerY, rightY, middle, after.derivatives.apply(right));
+            return x -> {
+                if (x < center) return leftHalf.at(x);
+                if (x == center) return centerY;
+                return rightHalf.at(x);
+            };
+        }
+
+        private static double harmonicMean(double leftSlope, double rightSlope) {
+            if (leftSlope == 0 || rightSlope == 0 || Math.signum(leftSlope) != Math.signum(rightSlope)) return 0;
+            return 2 / (1 / leftSlope + 1 / rightSlope);
+        }
+
+        private static Response quinticTransition(double left, double right, double leftY, double rightY,
+            Derivatives start, Derivatives end) {
+            double h = right - left;
+            double a0 = leftY;
             double a1 = h * start.firstDerivative;
             double a2 = 0.5 * (h * start.secondDerivative) * h;
-            double v = after.response.at(right) - (a0 + a1 + a2);
+            double v = rightY - (a0 + a1 + a2);
             double d = h * end.firstDerivative - (a1 + 2 * a2);
             double q = (h * end.secondDerivative) * h - 2 * a2;
             double a3 = 10 * v - 4 * d + 0.5 * q;
@@ -206,15 +254,9 @@ public interface Response {
             };
         }
 
-        private void validateSegment(double x, double y) {
+        private void validateSegment(double x) {
             if (points.isEmpty()) throw new IllegalStateException("Set the starting point first");
-            validatePoint(x, y);
-        }
-
-        private void validatePoint(double x, double y) {
-            if (!Double.isFinite(x) || !points.isEmpty() && x <= points.get(points.size() - 1).x)
-                throw new IllegalArgumentException("X coordinates must be finite and strictly increasing");
-            if (!Double.isFinite(y)) throw new IllegalArgumentException("Y coordinates must be finite");
+            if (!(x > points.getLast().x)) throw new IllegalArgumentException("X coordinates must be strictly increasing");
         }
 
         private Builder addSegment(double x, double y, DoubleUnaryOperator shape,
@@ -229,8 +271,7 @@ public interface Response {
                 sample -> sample == x ? y : startY + shape.applyAsDouble((sample - startX) / dx) * dy,
                 sample -> {
                     Derivatives d = derivatives.apply((sample - startX) / dx);
-                    double secondDerivative = d.secondDerivative == 0 ? 0 : d.secondDerivative * scale / dx;
-                    return new Derivatives(d.firstDerivative * scale, secondDerivative);
+                    return new Derivatives(d.firstDerivative * scale, d.secondDerivative * scale / dx);
                 });
             points.add(new Point(x, y, segment, 0));
             return this;
@@ -240,26 +281,110 @@ public interface Response {
             return new Segment(constant(y), x -> new Derivatives(0, 0));
         }
 
-        private static Derivatives numericalDerivatives(DoubleUnaryOperator shape, double t) {
-            double step = DERIVATIVE_STEP;
-            double y = shape.applyAsDouble(t);
-            if (t >= step && t <= 1 - step) {
-                double left = shape.applyAsDouble(t - step) - y;
-                double right = shape.applyAsDouble(t + step) - y;
-                return new Derivatives((right - left) / (2 * step), (right + left) / (step * step));
+        private static BiFunction<Point, Segment, Segment> shiftedExtension(DoubleUnaryOperator function,
+            DoubleFunction<Derivatives> derivatives) {
+            Objects.requireNonNull(function);
+            return (point, adjacent) -> {
+                double atJoin = function.applyAsDouble(point.x);
+                return new Segment(
+                    x -> x == point.x ? point.y : function.applyAsDouble(x) - atJoin + point.y,
+                    derivatives);
+            };
+        }
+
+        private static Segment dampedExtension(Point point, Segment adjacent, double guideX, double guideY,
+            double direction) {
+            double distance = direction * (guideX - point.x);
+            if (!(distance > 0))
+                throw new IllegalArgumentException("Guide X must be outside the curve on the extension side");
+
+            double slope = adjacent == null ? 0 : adjacent.derivatives.apply(point.x).firstDerivative;
+            if (slope == 0) return plateau(point.y);
+
+            double outwardSlope = direction * slope;
+            if (outwardSlope > 0) return logarithmicExtension(point, slope, direction, distance, guideY);
+            if (!(point.y > 0))
+                throw new IllegalArgumentException(
+                    "An extension with a negative outward slope needs a positive Y to decay to zero");
+            return exponentialExtension(point, -outwardSlope, direction, distance, guideY);
+        }
+
+        private static Segment logarithmicExtension(Point point, double slope, double direction, double distance,
+            double guideY) {
+            double speed = Math.abs(slope);
+            double ratio = Math.clamp((guideY - point.y) / distance / speed, DAMPED_TOLERANCE, 1 - DAMPED_TOLERANCE);
+            double low = 0;
+            double high = 1;
+            while (Math.log1p(high) / high > ratio) high *= 2;
+            for (int i = 0; i < 64; i++) {
+                double mid = (low + high) * 0.5;
+                if (Math.log1p(mid) / mid > ratio) low = mid;
+                else high = mid;
             }
 
-            if (t > 0.5) step = -step;
-            double first = shape.applyAsDouble(t + step) - y;
-            double second = shape.applyAsDouble(t + 2 * step) - y;
-            double third = shape.applyAsDouble(t + 3 * step) - y;
-            return new Derivatives((4 * first - second) / (2 * step),
-                (-5 * first + 4 * second - third) / (step * step));
+            double bend = (low + high) * 0.5 / distance;
+            double x0 = point.x;
+            double y0 = point.y;
+            return new Segment(
+                x -> y0 + speed * (Math.log1p(bend * (direction * (x - x0))) / bend),
+                x -> {
+                    double denominator = 1 + bend * (direction * (x - x0));
+                    return new Derivatives(slope / denominator, -(speed / denominator) * (bend / denominator));
+                });
+        }
+
+        private static Segment exponentialExtension(Point point, double speed, double direction, double distance,
+            double guideY) {
+            double x0 = point.x;
+            double y0 = point.y;
+            double ratio = Math.clamp(guideY / y0, DAMPED_TOLERANCE, 1 - DAMPED_TOLERANCE);
+            double initialRate = speed / y0;
+            double targetRate = -Math.log(ratio) / distance;
+            double finalRate;
+            double bend;
+            if (targetRate >= initialRate) {
+                finalRate = targetRate + (targetRate - initialRate);
+                bend = 1 / distance;
+            } else {
+                finalRate = targetRate * 0.5;
+                bend = (initialRate - targetRate) / finalRate / distance;
+            }
+
+            // The exponent is d times a weighted average of the initial and final rates.
+            Response response = x -> {
+                double d = direction * (x - x0);
+                double w = 1 / (1 + bend * d);
+                return y0 * Math.exp(-d * (initialRate * w + finalRate * (1 - w)));
+            };
+            return new Segment(response, x -> {
+                double d = direction * (x - x0);
+                double w = 1 / (1 + bend * d);
+                double wSquared = w * w;
+                double rate = initialRate * wSquared + finalRate * (1 - wSquared);
+                double rateDerivative = 2 * (finalRate - initialRate) * bend * wSquared * w;
+                double y = response.at(x);
+                return new Derivatives(-direction * y * rate, y * (rate * rate - rateDerivative));
+            });
+        }
+
+        private static DoubleFunction<Derivatives> analyticDerivatives(DoubleUnaryOperator firstDerivative,
+            DoubleUnaryOperator secondDerivative) {
+            Objects.requireNonNull(firstDerivative);
+            Objects.requireNonNull(secondDerivative);
+            return x -> new Derivatives(firstDerivative.applyAsDouble(x), secondDerivative.applyAsDouble(x));
+        }
+
+        private static Derivatives numericalDerivatives(DoubleUnaryOperator function, double x) {
+            double step = DERIVATIVE_STEP;
+            double y = function.applyAsDouble(x);
+            double left = function.applyAsDouble(x - step) - y;
+            double right = function.applyAsDouble(x + step) - y;
+            return new Derivatives((right - left) / (2 * step), (right + left) / (step * step));
         }
 
         private static DoubleUnaryOperator normalizeEndpoints(DoubleUnaryOperator shape, double start, double range) {
             if (start == 0 && range == 1) return shape;
-            if (!Double.isFinite(range) || range == 0)
+            if (range == 0)
                 throw new IllegalArgumentException("Invalid shape range");
 
             return t -> (shape.applyAsDouble(t) - start) / range;
